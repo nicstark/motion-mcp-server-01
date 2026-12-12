@@ -71,7 +71,9 @@ Your MCP URL will be:
 https://motion-mcp-server.YOUR_SUBDOMAIN.workers.dev/mcp/YOUR_SECRET
 ```
 
-Use exactly that address. The secret goes at the end of the path and nothing follows it: the server advertises its own sub-paths (such as the message endpoint) during a session, so do not append `/sse` or any other sub-path to the secret.
+Use exactly that address. The secret goes at the end of the path and nothing follows it. The server speaks MCP Streamable HTTP on that single endpoint; do not append `/sse` or any other sub-path.
+
+Clients that can send headers can keep the secret out of the URL instead: point them at `https://motion-mcp-server.YOUR_SUBDOMAIN.workers.dev/mcp` and send `Authorization: Bearer YOUR_SECRET`.
 
 #### Connecting from Claude
 
@@ -79,12 +81,22 @@ Use exactly that address. The secret goes at the end of the path and nothing fol
 2. Add your MCP URL
 3. The server syncs automatically to the Claude mobile app
 
+For Claude Code, use the Streamable HTTP transport:
+
+```bash
+claude mcp add --transport http motion https://motion-mcp-server.YOUR_SUBDOMAIN.workers.dev/mcp --header "Authorization: Bearer YOUR_SECRET"
+```
+
+In Claude Desktop, add the same URL as a remote server of type `http` (not `sse`).
+
 #### Connecting from ChatGPT
 
 1. Go to ChatGPT Settings > Connectors
 2. Add your MCP URL
 
 > **Security:** The secret in the URL prevents casual discovery. Treat the full URL like a password — don't share it publicly.
+
+> **Transport:** Only Streamable HTTP is served. The older HTTP+SSE transport (a `GET` stream plus a `/message` endpoint) was retired in the move to a stateless server; a client configured with transport type `sse` must be switched to `http`.
 
 Tool configuration works the same as the local server. Set `MOTION_MCP_TOOLS` in `wrangler.toml` under `[vars]`, or override via `wrangler secret put MOTION_MCP_TOOLS`.
 
@@ -113,8 +125,8 @@ All 10 tools are enabled by default. If you run multiple MCP servers and want to
 | Level | Tools | Description |
 |---|---|---|
 | **minimal** | 3 | Tasks, projects, workspaces only |
-| **essential** | 7 | Adds users, search, comments, schedules |
-| **complete** (default) | 10 | Full API access including custom fields, recurring tasks, statuses |
+| **essential** | 8 | Adds users, search, comments, schedules, statuses |
+| **complete** (default) | 10 | Full API access including custom fields and recurring tasks |
 | **custom** | varies | Pick exactly the tools you need |
 
 Custom example:
@@ -125,9 +137,11 @@ MOTION_MCP_TOOLS=custom:motion_tasks,motion_projects,motion_search npx motionmcp
 ## Tools Reference
 
 ### motion_tasks
-**Operations:** `create`, `list`, `get`, `update`, `delete`, `move`, `unassign`
+**Operations:** `create`, `list`, `list_all_uncompleted`, `get`, `update`, `delete`, `move`, `unassign`
 
 The primary tool for task management. Supports all Motion API parameters including `name`, `description`, `priority`, `dueDate`, `duration`, `labels`, `assigneeId`, and `autoScheduled`. You can reference workspaces and projects by name — the server resolves them automatically.
+
+`list_all_uncompleted` spans every workspace in one call (it ignores `workspaceId`/`workspaceName`) and honors the `dueDate` and `priority` filters, so "what's due this week across all my workspaces?" resolves directly. On `list`, `dueDate` is an inclusive on-or-before-day bound that includes overdue tasks (so `dueDate: "today"` answers "what's due today?"), and `completedAfter` / `completedBefore` bound by completion date in your account's time zone for "what did I get done this week?". Dates are interpreted in your Motion account's time zone, and list responses lead with a header naming that zone and today's local date.
 
 ```json
 {
@@ -181,7 +195,7 @@ Read and add comments on tasks and projects.
 ### motion_schedules
 **Operations:** `list`
 
-Retrieve user schedules and time zones. Supports prioritized scheduling with conflict detection and workload breakdowns by status, priority, and project.
+Retrieve user schedules, showing each day's working hours (start-end per day) and time zones. These are recurring working-hour templates only — they do not expose actual calendar events or meetings, so they cannot by themselves show a true free/busy picture; combine with tasks' `scheduledStart`/`scheduledEnd` to see what Motion has auto-booked.
 
 ### motion_custom_fields
 **Operations:** `list`, `create`, `delete`, `add_to_project`, `remove_from_project`, `add_to_task`, `remove_from_task`

@@ -19,7 +19,7 @@ npm run type-check         # Type checking without emitting files
 npm test                   # Run all unit tests (node + worker projects)
 npm test -- handlers.task  # Run a single test file by name fragment
 npm test -- --reporter=verbose  # Run with verbose output
-npm run test:worker        # Worker auth tests only (runs in workerd)
+npm run test:worker        # Worker tests only: auth gate + stateless MCP handler (runs in workerd)
 npm run test:integration   # Integration tests (requires MOTION_API_KEY in .env)
 
 # Worker (Cloudflare)
@@ -34,19 +34,21 @@ npm run build && npm run worker:type-check
 timeout 3s npm run mcp
 ```
 
+Releasing (version bump, tag, GitHub release, npm publish, Worker deploy) is documented step by step in `DEVELOPER.md` under "Releasing".
+
 ## Testing
 
 Uses **vitest**. `vitest.config.mts` defines two projects that both run under `npm test`:
 
 - **node** — unit tests in `tests/**/*.spec.ts`, 10s timeout, mocked services, `tests/setup.ts` silences console.error
-- **worker** — `tests/worker/**/*.spec.ts`, run inside workerd via `@cloudflare/vitest-pool-workers`
+- **worker** — `tests/worker/**/*.spec.ts`, run inside workerd via `@cloudflare/vitest-plugin`
 
 Integration tests live in `tests/integration/**/*.integration.test.ts` and use their own config.
 
 - Integration tests: 60s timeout, sequential execution (rate limits), requires `MOTION_API_KEY` env var
 - Handler tests mock `MotionApiService` and `WorkspaceResolver`; service returns use `ListResult<T>` shape (`{ items, truncation }`)
-- Worker tests cover `src/worker.ts` authentication. They must run in workerd, not Node: `crypto.subtle.timingSafeEqual` is a Workers extension Node does not implement, and the path rewrites depend on Workers `Request`/`URL` semantics. Bindings come from `wrangler.toml` with fake `MOTION_API_KEY`/`MOTION_MCP_SECRET` values injected in the config, and `MotionMCPAgent.serve()/mount()` are stubbed so authorized requests are observable without a live MCP session.
-- The config is `.mts` because `@cloudflare/vitest-pool-workers` is ESM-only and the package is CommonJS.
+- Worker tests cover `src/worker.ts` authentication. They must run in workerd, not Node: `crypto.subtle.timingSafeEqual` is a Workers extension Node does not implement, and the path rewrites depend on Workers `Request`/`URL` semantics. Bindings come from `wrangler.toml` with fake `MOTION_API_KEY`/`MOTION_MCP_SECRET` values injected in the config. The auth tests stub `mcpTransport.handle` so authorized requests are observable; a second block runs unstubbed through the real `createMcpHandler` (initialize, tools/list, schema rejection, 405 on GET/DELETE) and stops short of any tool call that would reach Motion.
+- The config is `.mts` because `@cloudflare/vitest-plugin` is ESM-only and the package is CommonJS.
 
 ## Architecture
 
@@ -55,7 +57,7 @@ Integration tests live in `tests/integration/**/*.integration.test.ts` and use t
 Both share all handlers, services, tools, and utilities — they differ only in transport and API key source.
 
 - **Stdio Server** (`src/mcp-server.ts`): Uses `Server` from MCP SDK. API key from `MOTION_API_KEY` env var.
-- **Cloudflare Worker** (`src/worker.ts`): Uses `McpAgent` from Cloudflare Agents SDK with Durable Objects. API key from Worker secret. Auth via secret token in URL path (`/mcp/SECRET`).
+- **Cloudflare Worker** (`src/worker.ts`): Uses the stateless `createMcpHandler` from the Cloudflare Agents SDK (`agents/mcp/server`) with a v2 `McpServer` from `@modelcontextprotocol/server`, built fresh per request. No Durable Object. API key from Worker secret. Auth via `Authorization: Bearer SECRET` or a secret token in the URL path (`/mcp/SECRET`), checked before the handler runs.
 
 ### Handler Architecture (`src/handlers/`)
 
@@ -71,8 +73,8 @@ Handlers access `this.motionService` (API client) and `this.workspaceResolver` (
 
 Configured via `MOTION_MCP_TOOLS` env var:
 - `minimal` (3): motion_tasks, motion_projects, motion_workspaces
-- `essential` (7): + motion_users, motion_search, motion_comments, motion_schedules
-- `complete` (10, default): + motion_custom_fields, motion_recurring_tasks, motion_statuses
+- `essential` (8): + motion_users, motion_search, motion_comments, motion_schedules, motion_statuses
+- `complete` (10, default): + motion_custom_fields, motion_recurring_tasks
 - `custom:tool1,tool2`: Exact tool selection
 
 ### Core Service (`src/services/motionApi.ts`)
