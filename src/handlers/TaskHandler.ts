@@ -47,6 +47,8 @@ interface ListTaskParams {
   assignee?: string;
   priority?: string;
   dueDate?: string;
+  completedAfter?: string;
+  completedBefore?: string;
   labels?: string[];
   limit?: number;
 }
@@ -94,6 +96,8 @@ interface UnassignTaskParams {
 interface ListAllUncompletedParams {
   assigneeId?: string;
   assignee?: string;
+  priority?: string;
+  dueDate?: string;
   limit?: number;
 }
 
@@ -307,16 +311,41 @@ export class TaskHandler extends BaseHandler {
       ));
     }
 
+    // Resolve the account zone once; reused for filtering by dueDate and for display.
+    const timeZone = await this.resolveTimeZone();
+
     // Validate and parse due date if provided
     let validatedDueDate: string | undefined;
     if (params.dueDate) {
-      const parsedDate = parseFilterDate(params.dueDate, await this.resolveTimeZone());
+      const parsedDate = parseFilterDate(params.dueDate, timeZone);
       if (!parsedDate) {
         return this.handleError(new Error(
           `Invalid date format "${params.dueDate}". Use YYYY-MM-DD format or relative dates like 'today', 'tomorrow'`
         ));
       }
       validatedDueDate = parsedDate;
+    }
+
+    // Validate and parse completion-date bounds if provided
+    let validatedCompletedAfter: string | undefined;
+    if (params.completedAfter) {
+      const parsed = parseFilterDate(params.completedAfter, timeZone);
+      if (!parsed) {
+        return this.handleError(new Error(
+          `Invalid date format "${params.completedAfter}". Use YYYY-MM-DD format or relative dates like 'today', 'yesterday'`
+        ));
+      }
+      validatedCompletedAfter = parsed;
+    }
+    let validatedCompletedBefore: string | undefined;
+    if (params.completedBefore) {
+      const parsed = parseFilterDate(params.completedBefore, timeZone);
+      if (!parsed) {
+        return this.handleError(new Error(
+          `Invalid date format "${params.completedBefore}". Use YYYY-MM-DD format or relative dates like 'today', 'yesterday'`
+        ));
+      }
+      validatedCompletedBefore = parsed;
     }
 
     // Validate labels if provided
@@ -336,8 +365,11 @@ export class TaskHandler extends BaseHandler {
       assigneeId: resolvedAssigneeId,
       priority: params.priority as ValidPriority | undefined,
       dueDate: validatedDueDate,
+      completedAfter: validatedCompletedAfter,
+      completedBefore: validatedCompletedBefore,
       labels: params.labels,
-      limit: params.limit
+      limit: params.limit,
+      timeZone
     });
 
     const statusDisplay = params.includeAllStatuses
@@ -357,7 +389,7 @@ export class TaskHandler extends BaseHandler {
       dueDate: params.dueDate,
       limit: params.limit,
       truncation,
-      timeZone: await this.resolveTimeZone()
+      timeZone
     });
   }
 
@@ -542,18 +574,45 @@ export class TaskHandler extends BaseHandler {
    * @returns Formatted list of uncompleted tasks from all workspaces
    */
   private async handleListAllUncompleted(params: ListAllUncompletedParams): Promise<McpToolResponse> {
+    if (params.priority && !isValidPriority(params.priority)) {
+      return this.handleError(new Error(
+        `Invalid priority "${params.priority}". Valid values are: ASAP, HIGH, MEDIUM, LOW`
+      ));
+    }
+
+    const timeZone = await this.resolveTimeZone();
+
+    let validatedDueDate: string | undefined;
+    if (params.dueDate) {
+      const parsedDate = parseFilterDate(params.dueDate, timeZone);
+      if (!parsedDate) {
+        return this.handleError(new Error(
+          `Invalid date format "${params.dueDate}". Use YYYY-MM-DD format or relative dates like 'today', 'tomorrow'`
+        ));
+      }
+      validatedDueDate = parsedDate;
+    }
+
     const { resolvedId, display } =
       await this.resolveAssignee(params.assigneeId, params.assignee);
 
-    const { items: tasks, truncation } = await this.motionService.getAllUncompletedTasks(params.limit, resolvedId);
+    const { items: tasks, truncation } = await this.motionService.getAllUncompletedTasks({
+      limit: params.limit,
+      assigneeId: resolvedId,
+      dueDate: validatedDueDate,
+      priority: params.priority as ValidPriority | undefined,
+      timeZone
+    });
 
     return formatTaskList(tasks, {
       status: 'uncompleted',
       assigneeName: display || resolvedId,
+      priority: params.priority,
+      dueDate: params.dueDate,
       limit: params.limit,
       allWorkspaces: true,
       truncation,
-      timeZone: await this.resolveTimeZone()
+      timeZone
     });
   }
 

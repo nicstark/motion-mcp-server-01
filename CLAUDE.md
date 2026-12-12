@@ -1,124 +1,69 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Nic's fork of Devon Hillard's MotionMCP (upstream: github.com/devondragon/MotionMCP; `package.json` still points there). An MCP server that wraps Motion's task management API (`https://api.usemotion.com/v1`) for LLMs. Two entry points share all the code: a local stdio server and a remote Cloudflare Worker. The Worker is the deployed one Nic uses as a connector.
 
-## Motion MCP Server
+## Stack
 
-MCP server bridging Motion's task management API with LLMs via the Model Context Protocol. Supports both local (stdio) and remote (Cloudflare Workers) deployment.
+TypeScript (strict), Node 22.12+ (`mise.toml` pins 24), npm with `package-lock.json`. MCP SDK v1 for stdio; for the Worker, `agents` `createMcpHandler` with a v2 `McpServer` from `@modelcontextprotocol/server` (both pinned exactly). axios, AJV, zod. Tests: vitest, with a second project that runs inside workerd.
 
-## Common Commands
+## Commands
 
 ```bash
-# Build & Run
-npm run build              # Compile TypeScript to dist/
-npm run mcp                # Start MCP server (compiled)
-npm run mcp:dev            # Start MCP server (ts-node, no build needed)
-npm run type-check         # Type checking without emitting files
-
-# Testing (vitest)
-npm test                   # Run all unit tests (node + worker projects)
-npm test -- handlers.task  # Run a single test file by name fragment
-npm test -- --reporter=verbose  # Run with verbose output
-npm run test:worker        # Worker auth tests only (runs in workerd)
-npm run test:integration   # Integration tests (requires MOTION_API_KEY in .env)
-
-# Worker (Cloudflare)
-npm run worker:dev             # Local Worker at http://localhost:8787
-npm run worker:deploy          # Deploy to Cloudflare
-npm run worker:type-check      # Type-check Worker code (separate tsconfig)
-
-# Verify both entry points compile
-npm run build && npm run worker:type-check
-
-# Quick startup smoke test
-timeout 3s npm run mcp
+npm ci                         # install (the SessionStart hook does this in cloud sessions)
+npm run build                  # generate:types (npx tsx) then tsc -> dist/
+npm run type-check             # stdio code
+npm run worker:type-check      # Worker code (separate tsconfig)
+npm test                       # all unit tests: node + worker projects (~10 s, no network)
+npm test -- handlers.task      # one file by name fragment
+npm run test:worker            # Worker auth tests only (workerd)
+npm run test:integration       # LIVE Motion API, needs MOTION_API_KEY
+npm run mcp:dev                # stdio server via ts-node
+timeout 3s npm run mcp         # startup smoke test after build
+npm run worker:dev             # local Worker at http://localhost:8787
+npm run worker:deploy          # deploy to Cloudflare (ask Nic first)
 ```
 
-## Testing
+Before calling work done: `npm run build && npm run worker:type-check && npm test`.
 
-Uses **vitest**. `vitest.config.mts` defines two projects that both run under `npm test`:
+## Env vars
 
-- **node** — unit tests in `tests/**/*.spec.ts`, 10s timeout, mocked services, `tests/setup.ts` silences console.error
-- **worker** — `tests/worker/**/*.spec.ts`, run inside workerd via `@cloudflare/vitest-pool-workers`
+| var | used by | notes |
+|---|---|---|
+| `MOTION_API_KEY` | stdio server, integration tests, Worker secret | required to talk to Motion |
+| `MOTION_MCP_SECRET` | Worker secret | `Authorization: Bearer` token, or in the URL path `/mcp/SECRET` as a fallback |
+| `MOTION_MCP_TOOLS` | both | `minimal`, `essential`, `complete` (code default), `custom:a,b`. `wrangler.toml` sets `essential` for the Worker |
+| `MOTION_INTEGRATION_PROJECT` | integration tests | project to create test tasks in; default `MCP Integration Tests` |
+| `VALIDATION_MODE` | schemas | `strict`, `lenient` (default), `off` |
+| `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | wrangler | only for `worker:deploy` from a non-interactive session |
 
-Integration tests live in `tests/integration/**/*.integration.test.ts` and use their own config.
-
-- Integration tests: 60s timeout, sequential execution (rate limits), requires `MOTION_API_KEY` env var
-- Handler tests mock `MotionApiService` and `WorkspaceResolver`; service returns use `ListResult<T>` shape (`{ items, truncation }`)
-- Worker tests cover `src/worker.ts` authentication. They must run in workerd, not Node: `crypto.subtle.timingSafeEqual` is a Workers extension Node does not implement, and the path rewrites depend on Workers `Request`/`URL` semantics. Bindings come from `wrangler.toml` with fake `MOTION_API_KEY`/`MOTION_MCP_SECRET` values injected in the config, and `MotionMCPAgent.serve()/mount()` are stubbed so authorized requests are observable without a live MCP session.
-- The config is `.mts` because `@cloudflare/vitest-pool-workers` is ESM-only and the package is CommonJS.
+Worker secrets are set with `npx wrangler secret put MOTION_API_KEY` / `MOTION_MCP_SECRET`, never in `wrangler.toml`. `.env` is gitignored; copy `.env.example` for local runs.
 
 ## Architecture
 
-### Entry Points
+- `src/mcp-server.ts`: stdio entry (`Server` from MCP SDK v1). `src/worker.ts`: Worker entry, stateless `createMcpHandler` built per request, no Durable Object. Streamable HTTP only (no SSE). Auth by Bearer header or path secret, compared with `timingSafeEqual`.
+- `src/handlers/`: one handler per tool, extending `BaseHandler`, `switch(operation)` in `handle()`, routed by `HandlerFactory`.
+- `src/tools/`: `ToolDefinitions.ts` (JSON Schemas), `ToolRegistry.ts` (tiers: minimal 3, essential 8, complete 10), `ToolConfigurator.ts`.
+- `src/services/motionApi.ts`: the only Motion API client. Caching (`CACHE_TTL`), GET-only retry (`RETRY_CONFIG`), pagination (`LIMITS`). Returns `ListResult<T>` (`{ items, truncation }`).
+- `src/utils/`: sanitizing, response formatting, workspace name resolution, AJV validation, `jsonSchemaToZod.ts` (Worker only).
 
-Both share all handlers, services, tools, and utilities — they differ only in transport and API key source.
+Adding a tool: handler in `src/handlers/`, register in `HandlerFactory`, schema in `ToolDefinitions.ts`, tier in `ToolRegistry.ts`, then `npm run generate:types`.
 
-- **Stdio Server** (`src/mcp-server.ts`): Uses `Server` from MCP SDK. API key from `MOTION_API_KEY` env var.
-- **Cloudflare Worker** (`src/worker.ts`): Uses `McpAgent` from Cloudflare Agents SDK with Durable Objects. API key from Worker secret. Auth via secret token in URL path (`/mcp/SECRET`).
+## Conventions
 
-### Handler Architecture (`src/handlers/`)
+- Conventional Commits (`feat(tools): ...`, `fix(handlers): ...`). Update `CHANGELOG.md` for user-visible changes.
+- Log only to stderr as JSON (`mcpLog`); stdout belongs to the MCP protocol. Never log secrets.
+- Errors go back through `formatMcpError`.
+- Handler tests mock `MotionApiService` and `WorkspaceResolver`.
 
-Command pattern: each resource type has a handler extending `BaseHandler`. `HandlerFactory` routes tool calls to handlers by tool name.
+## Gotchas
 
-Handlers access `this.motionService` (API client) and `this.workspaceResolver` (name-to-ID resolution). Operations are dispatched via `switch(operation)` in `handle()`.
-
-### Tool Management (`src/tools/`)
-
-- `ToolRegistry`: Manages definitions and tier mappings
-- `ToolConfigurator`: Validates config string, returns enabled tool set
-- `ToolDefinitions`: JSON Schema definitions for all tools
-
-Configured via `MOTION_MCP_TOOLS` env var:
-- `minimal` (3): motion_tasks, motion_projects, motion_workspaces
-- `essential` (7): + motion_users, motion_search, motion_comments, motion_schedules
-- `complete` (10, default): + motion_custom_fields, motion_recurring_tasks, motion_statuses
-- `custom:tool1,tool2`: Exact tool selection
-
-### Core Service (`src/services/motionApi.ts`)
-
-Centralized Motion API client (`https://api.usemotion.com/v1`). Features:
-- Workspace name-to-ID and project name resolution
-- Caching with per-resource TTLs (defined in `src/utils/constants.ts` as `CACHE_TTL`)
-- Retry with exponential backoff (GET requests only, config in `RETRY_CONFIG`)
-- Pagination with configurable limits (`LIMITS.MAX_PAGES`, `LIMITS.MAX_PAGE_SIZE`)
-- All logging to stderr in JSON format (MCP compliance)
-
-### Utilities (`src/utils/`)
-
-- **sanitize.ts**: `sanitizeTextContent`, `sanitizeName`, `sanitizeDescription`, `sanitizeCommentContent` — strip HTML/script tags, normalize whitespace. Length limits are caller's responsibility.
-- **responseFormatters.ts**: Consistent MCP response formatting for all resource types (tasks, projects, workspaces, comments, etc.)
-- **constants.ts**: `LIMITS`, `RETRY_CONFIG`, `CACHE_TTL`, `createMinimalPayload()` (strips undefined/empty strings, preserves `null` and `[]`), `VALID_PRIORITIES`, `parseFilterDate()`
-- **workspaceResolver.ts**: Workspace name resolution with fuzzy matching
-- **parameterUtils.ts**: Parameter parsing (auto-scheduling, duration, labels)
-- **validator.ts**: Runtime input validation via AJV against tool JSON schemas
-- **jsonSchemaToZod.ts**: Converts JSON Schema to Zod for Worker entry point (excluded from main build)
-
-## Consolidated Tools
-
-| Tool | Operations |
-|------|-----------|
-| motion_tasks | create, list, list_all_uncompleted, get, update, delete, move, unassign |
-| motion_projects | create, list, get |
-| motion_workspaces | list, get |
-| motion_users | list, current |
-| motion_search | content |
-| motion_comments | list, create |
-| motion_custom_fields | list, create, delete, add_to_project, remove_from_project, add_to_task, remove_from_task |
-| motion_recurring_tasks | list, create, delete |
-| motion_schedules | list |
-| motion_statuses | list |
-
-## Build System
-
-- **Two tsconfigs**: `tsconfig.json` (CommonJS, excludes `worker.ts` and `jsonSchemaToZod.ts`) and `tsconfig.worker.json` (ES2022, bundler resolution, Workers types)
-- Stdio server compiles to `dist/`; Wrangler bundles Worker separately
-- Changes to shared code (handlers, services, tools, utils) affect both entry points — always verify both builds pass
-
-## Adding a New Handler
-
-1. Create handler class extending `BaseHandler` in `src/handlers/`
-2. Implement `handle()` method with operation switch
-3. Register in `HandlerFactory`
-4. Add tool schema in `ToolDefinitions.ts` (auto-registered via `allToolDefinitions`)
-5. Add to appropriate tier in `ToolRegistry.ts`
+- `src/types/mcp-tool-args.ts` is generated from `ToolDefinitions.ts` by `npm run build`. Don't edit it by hand; commit the regenerated file with schema changes.
+- `generate:types` runs `npx tsx`, which is not a devDependency, so the first build downloads it from npm.
+- Two tsconfigs: `tsconfig.json` (CommonJS, excludes `worker.ts` and `jsonSchemaToZod.ts`) and `tsconfig.worker.json`. Shared code changes must pass both.
+- Worker tests must run in workerd, not Node (`crypto.subtle.timingSafeEqual`, Workers `Request`/`URL`). `vitest.config.mts` injects fake secrets; it is `.mts` because `@cloudflare/vitest-plugin` is ESM-only.
+- Integration tests create and delete real tasks and custom fields in Nic's Motion account, run sequentially for rate limits (60 s timeout). Run them only when asked.
+- Cloudflare Workers Builds is connected to this repo: a merge to `main` deploys the Worker to production (the live connector Nic uses), and other branches get preview builds. Treat merging as deploying. Nic doesn't run `npm run worker:deploy` from the cloud; ask before deploying.
+- `wrangler.toml` keeps both Durable Object migration tags (`v1` creates, `v2` deletes `MotionMCPAgent`). Don't remove them.
+- Synced from upstream by copying changes (no shared git history). To sync again, diff upstream from the last synced commit (`82a7728`) and apply; keep the `motion-mcp-server-01` package and Worker names.
+- `package.json` `allowScripts` pins the exact `workerd`/`esbuild` versions allowed to run install scripts. Update it when bumping wrangler.
+- `AGENTS.md`, `context/` and `context.bak/` are older notes from upstream and partly stale (e.g. "no test suite"). Trust this file and the code. Releasing steps are in `DEVELOPER.md`.

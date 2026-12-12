@@ -4,10 +4,14 @@ This guide is for contributors and anyone running Motion MCP locally from source
 
 ## Prerequisites
 
-- Node.js 22 or newer for development (Node 24 recommended; the repo pins 24 via `mise.toml`).
-  The published server runs on Node 20+, but the dev toolchain does not: `wrangler`,
-  `miniflare`, and `@cloudflare/vitest-pool-workers` all declare `engines.node >= 22`,
-  and `npm test` now boots workerd for the Worker test project.
+- Node.js 22.12 or newer for development (Node 24 recommended; the repo pins 24 via `mise.toml`).
+  The published stdio server runs on Node 20+ (its floor comes from `@hono/node-server`, a
+  dependency of the MCP SDK), but the dev toolchain does not: `wrangler` and `miniflare`
+  (which `@cloudflare/vitest-plugin` depends on) declare `engines.node >= 22.12`, and
+  `npm test` boots workerd for the Worker test project. `agents` and
+  `@modelcontextprotocol/server` are dev dependencies because only the Worker imports them
+  and Wrangler bundles the Worker at deploy time; keep Worker-only packages there so
+  `npx motionmcp` users don't download them.
 - npm (comes with Node)
 - A Motion API key: https://app.usemotion.com/settings/api
 
@@ -52,9 +56,9 @@ Both commands start the MCP server on stdio (no HTTP port). Clients like Claude 
 
 Set MOTION_MCP_TOOLS in your environment (for example in .env) to control the exposed tools:
 
-- minimal — core consolidated tools only: motion_tasks, motion_projects, motion_workspaces
-- essential (default) — consolidated tools plus commonly-used endpoints and helpers
-- complete — all consolidated tools
+- minimal — 3 tools: motion_tasks, motion_projects, motion_workspaces
+- essential — 7 tools: adds motion_users, motion_search, motion_comments, motion_schedules
+- complete (default) — all 10 tools: adds motion_custom_fields, motion_recurring_tasks, motion_statuses
 - custom:tool1,tool2 — specify exactly which tools to enable
 
 Examples:
@@ -62,7 +66,7 @@ Examples:
 # Only core consolidated tools
 MOTION_MCP_TOOLS=minimal npm run mcp:dev
 
-# Default set (explicit)
+# Reduced set
 MOTION_MCP_TOOLS=essential npm run mcp
 
 # Custom selection
@@ -121,7 +125,7 @@ Notes:
 
 ## Cloudflare Worker (remote MCP server)
 
-The project also includes a Cloudflare Worker entry point (`src/worker.ts`) that exposes the same MCP tools over HTTP. This enables access from Claude mobile/web and ChatGPT — any client that supports remote MCP servers via Streamable HTTP or SSE.
+The project also includes a Cloudflare Worker entry point (`src/worker.ts`) that exposes the same MCP tools over HTTP. This enables access from Claude mobile/web and ChatGPT — any client that supports remote MCP servers via Streamable HTTP.
 
 ### Prerequisites
 
@@ -152,12 +156,18 @@ npm run worker:deploy
 
 Your MCP URL will be: `https://motion-mcp-server.YOUR_SUBDOMAIN.workers.dev/mcp/YOUR_SECRET`
 
-The secret is the final path segment; clients use that address as-is. The server advertises its own sub-paths (such as the message endpoint) during a session, so do not append `/sse` or any other sub-path to the secret. A path-secret request to any other sub-path returns 404.
+The secret is the final path segment; clients use that address as-is. The Worker serves Streamable HTTP on that single endpoint, so do not append `/sse` or any other sub-path. A request to any sub-path returns 404 in both auth modes.
+
+Header-capable clients can use `https://motion-mcp-server.YOUR_SUBDOMAIN.workers.dev/mcp` with `Authorization: Bearer YOUR_SECRET` instead, which keeps the secret out of URLs and access logs.
 
 ### Connecting clients
 
 - **Claude (web/mobile):** Add the URL in [claude.ai](https://claude.ai) > Settings > Connectors. Syncs to mobile automatically.
+- **Claude Code:** `claude mcp add --transport http motion https://.../mcp --header "Authorization: Bearer YOUR_SECRET"`.
+- **Claude Desktop:** add the URL as a remote server of type `http`.
 - **ChatGPT (web/mobile):** Add the URL in Settings > Connectors.
+
+Only Streamable HTTP is served. The 2024-era HTTP+SSE transport (`GET` stream plus a `POST /message` endpoint) is no longer available; a client entry with transport type `sse` must be changed to `http`.
 
 ### Worker type checking
 
@@ -172,11 +182,60 @@ This is separate from the main `npm run type-check` / `npm run build` which comp
 ### Architecture notes
 
 - The Worker reuses all existing handlers, services, tools, and utilities — it only differs in transport
-- `McpAgent` from the Cloudflare Agents SDK handles Streamable HTTP and SSE via Durable Objects
+- The transport is `createMcpHandler` from the Cloudflare Agents SDK (`agents/mcp/server`), the stateless MCP SDK v2 handler. It serves one route, `/mcp`, and constructs a fresh `McpServer` (from `@modelcontextprotocol/server`) per request. No Durable Object is bound; `wrangler.toml` carries a `deleted_classes` migration that retired the earlier `McpAgent` class.
+- Stateless means no MCP session: a 2025-era Streamable HTTP client gets no `Mcp-Session-Id`, every `POST` is served on its own, and `GET`/`DELETE` on `/mcp` return 405. Server-initiated requests (sampling, elicitation) are unavailable; this server makes none.
+- `MotionApiService`, the handler factory, and the converted tool schemas are built once per isolate and shared across requests, so the service's workspace/project name caches stay warm even though each request gets its own `McpServer`. The handlers keep no per-session state; each tool call goes straight to Motion's REST API.
 - `MotionApiService` receives the API key from Worker env bindings instead of `process.env`
-- Tool JSON Schemas are converted to Zod schemas at init time (via `src/utils/jsonSchemaToZod.ts`) because `McpServer.tool()` requires Zod
-- Access is controlled by a secret token in the URL path — treat the full URL like a password
-- On the legacy-SSE message endpoint the raw secret is not used as the per-message credential. When a path-secret client opens an SSE stream, the Worker mints a short-lived HMAC credential (`src/utils/sessionCredential.ts`) and advertises it on the message endpoint the client then POSTs to, so the long-lived secret never lands in access/proxy logs. The credential expires after 24 hours (`SESSION_CREDENTIAL_TTL_MS`); a session held open longer gets 404s on message POSTs and reconnects, which mints a fresh one. Bearer-mode clients send the secret in the `Authorization` header instead and are unaffected.
+- Tool JSON Schemas are converted to Zod schemas once per isolate (via `src/utils/jsonSchemaToZod.ts`) because `McpServer.registerTool()` takes a Standard Schema; Zod v4 implements it
+- Access is controlled by a secret, sent as `Authorization: Bearer` or as the final URL path segment. The Worker authenticates before the handler ever sees the request, and hands it a URL carrying only `/mcp` (no secret segment, no caller query params). Because that gate is the trust boundary, the handler's browser `Origin` allow-list is set to `*`; the SDK's default would reject browser-origin clients on custom domains.
+- The stdio entry point (`src/mcp-server.ts`) still uses MCP SDK v1 (`@modelcontextprotocol/sdk`), pinned to the version `agents` requires as a peer. Both SDK packages are therefore direct dependencies.
+
+## Releasing
+
+A release is a version-bump PR, a git tag, a GitHub release, an npm publish, and a Worker redeploy. Nothing automates the last three; CI only builds and tests. Both entry points read `serverInfo.version` from `package.json` at runtime (`src/worker.ts` via a JSON import, `src/mcp-server.ts` via `require`), and a workerd test asserts the advertised version matches, so no source file needs a version edit.
+
+Version scheme: minor bumps so far, including for Worker-only breaking changes (2.9.0 changed the SSE credential, 2.10.0 dropped the SSE transport). Bump the major only for a change that breaks the npm stdio server's tool contract.
+
+1. Branch from an up-to-date `main`:
+
+   ```bash
+   git checkout main && git pull
+   git checkout -b chore/release-X.Y.Z
+   npm version X.Y.Z --no-git-tag-version   # bumps package.json and package-lock.json only
+   ```
+
+2. In `CHANGELOG.md`, insert `## [X.Y.Z] - YYYY-MM-DD` directly under `## [Unreleased]`, so the unreleased entries move under the new heading and `[Unreleased]` is left empty. Add nothing else; the release notes are copied from this section verbatim.
+
+3. Verify, then commit as `chore(release): X.Y.Z`, push, open the PR, and squash-merge once `build-and-test` is green:
+
+   ```bash
+   npm test && npm run build && npm run worker:type-check && npm run test:types
+   ```
+
+4. Tag the merge commit and publish the GitHub release from the changelog section:
+
+   ```bash
+   git checkout main && git pull
+   git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z
+   awk '/^## \[X.Y.Z\]/{f=1;next} /^## \[/{f=0} f' CHANGELOG.md > /tmp/notes.md
+   gh release create vX.Y.Z --title "vX.Y.Z" --notes-file /tmp/notes.md --latest
+   ```
+
+5. Publish to npm from the `main` checkout (`prepublishOnly` runs the type-check and build). This needs an npm login and prints "Your package is being processed and may take a few minutes to become available"; the registry can keep reporting the previous version for a few minutes, so poll `https://registry.npmjs.org/motionmcp` before treating it as failed:
+
+   ```bash
+   npm publish
+   ```
+
+6. Redeploy the Worker and verify it:
+
+   ```bash
+   npm run worker:deploy
+   curl https://motion-mcp-server.YOUR_SUBDOMAIN.workers.dev/health   # {"status":"ok",...}
+   npx wrangler tail motion-mcp-server --format json                  # then make a call from a connector
+   ```
+
+   The tail entry for that call should show `"executionModel": "stateless"`, a 200, no exceptions, and the `scriptVersion.id` printed by the deploy. An unauthenticated `POST /mcp` should return 404.
 
 ## Troubleshooting
 

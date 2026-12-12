@@ -88,6 +88,77 @@ function renderInZone(date: Date, timeZone: string, withTime: boolean): string |
 }
 
 /**
+ * One-line account date context: the resolved account timezone plus today's
+ * local date and weekday in that zone. Prepended to list responses so the model
+ * reasons about "this week", weekdays, and "now" against the account's actual
+ * zone instead of guessing (the wall-clock date it has from its own context is
+ * in an unknown zone, and nothing else in the payload states the account zone).
+ *
+ * `now` is injectable so callers/tests can pin the clock; production passes the
+ * real time. Falls back to a UTC-labelled reading when no usable zone is given.
+ */
+export function formatAccountDateContext(timeZone?: string, now: Date = new Date()): string {
+  const usableZone = timeZone && isValidTimeZone(timeZone) ? timeZone : undefined;
+  const zone = usableZone ?? 'UTC';
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: zone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'long'
+    })
+      .formatToParts(now)
+      .reduce<Record<string, string>>((acc, part) => {
+        acc[part.type] = part.value;
+        return acc;
+      }, {});
+
+    if (parts.year && parts.month && parts.day) {
+      const date = `${parts.year}-${parts.month}-${parts.day}`;
+      const weekday = parts.weekday ? ` (${parts.weekday})` : '';
+      const label = usableZone ?? 'unknown (times shown in UTC)';
+      return `Account timezone: ${label} | Today: ${date}${weekday}`;
+    }
+  } catch {
+    // fall through to a minimal UTC reading
+  }
+  return `Account timezone: ${usableZone ?? 'unknown (times shown in UTC)'} | Today: ${now.toISOString().slice(0, 10)}`;
+}
+
+/**
+ * Reduce an instant to its calendar date (YYYY-MM-DD) in a given zone.
+ *
+ * Motion returns dueDate as a UTC instant, so the raw ISO date portion is the
+ * UTC calendar day, which for a zone west of UTC is a day ahead of the local
+ * date near end-of-day. Callers comparing against a local calendar date (e.g.
+ * "today") must reduce the instant in the same zone first, or same-day tasks
+ * whose UTC date has rolled over are silently misclassified.
+ *
+ * Falls back to the UTC date portion when no zone is given or the runtime
+ * cannot honour it; returns the input's leading 10 chars for unparseable input.
+ */
+export function calendarDateInZone(value: string, timeZone?: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value.slice(0, 10);
+
+  if (timeZone) {
+    try {
+      // en-CA formats as YYYY-MM-DD.
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).format(date);
+    } catch {
+      // fall through to UTC
+    }
+  }
+  return date.toISOString().slice(0, 10);
+}
+
+/**
  * Format a full timestamp. Always emits the unambiguous ISO 8601 instant;
  * appends a zone-labelled local rendering when a zone is supplied.
  *

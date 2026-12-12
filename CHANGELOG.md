@@ -4,6 +4,39 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.11.0] - 2026-11-20
+
+### 🔒 Security
+
+- **Dependency updates clear all 23 `npm audit` advisories**: `@modelcontextprotocol/server` 2.0.0 → 2.4.0 and `@modelcontextprotocol/sdk` 1.30.0 → 1.32.2 (both still pinned), `agents` 0.21 → 0.34, `axios` 1.18 → 1.21, `zod` 4.4 → 4.6, `wrangler` 4.125 → 4.165, `vitest` 4.1.0 → 4.1.12, plus transitive fixes for `proxy-addr`, `undici`, `vite`, `hono`, `qs`, and others.
+
+### 🔄 Changed
+
+- **Smaller install for `npx motionmcp`**: `agents` and `@modelcontextprotocol/server` moved to `devDependencies`. Only the Worker imports them, and Wrangler bundles it at deploy time. A production install of the package drops from about 114 MB (184 packages) to about 30 MB, and the Babel 8 / rolldown / vite tree that `agents` pulled in (which declared Node `^22.18.0 || >=24.11.0`) is gone, so the published server's Node 20+ floor is accurate again. Development still needs Node 22.12+.
+- **dotenv 17 → 18**: its status output now goes to stderr; `config({ quiet: true })` is unchanged, and the removed `.env.vault` and preload features were not used.
+- **Worker `compatibility_date` 2025-04-01 → 2026-11-19**: opts the Worker into runtime changes since April 2025, including `node:http`/`node:https`, Node.js-compatible timers, and `nodejs_compat_v2` by default.
+- **CI actions**: `actions/checkout` and `actions/setup-node` v4 → v7, which run on Node 24 natively instead of the deprecated Node 20 runtime.
+- **Worker tests use `@cloudflare/vitest-plugin`**: `@cloudflare/vitest-pool-workers` was renamed and no longer receives updates; its exact pins held an unpatched `undici`, `sharp`, and `zod`. The `cloudflareTest` import and the `/types` entry are unchanged apart from the package name.
+
+## [2.10.0] - 2026-09-24
+
+### 🔄 Changed
+
+- **Cloudflare Worker moved from `McpAgent` to the stateless `createMcpHandler`**: Cloudflare deprecated and feature-froze `McpAgent`. The Worker now serves MCP through the Agents SDK's `createMcpHandler` with an MCP SDK v2 `McpServer` (`@modelcontextprotocol/server` 2.0.0, pinned) built fresh per request. The Durable Object binding is gone (`wrangler.toml` carries a `deleted_classes` migration for `MotionMCPAgent`), and the Motion API client, handler factory, and converted tool schemas are shared per isolate so name-resolution caches stay warm across requests. Connector URLs are unchanged: `/mcp/SECRET` and `/mcp` with `Authorization: Bearer` both work as before. (#158)
+- **Only Streamable HTTP is served**: the stateless handler answers each `POST /mcp` on its own, issues no `Mcp-Session-Id`, and returns 405 for `GET` and `DELETE`. The 2024-era HTTP+SSE transport (a `GET` stream plus `POST /mcp/message`) is no longer available, so any client entry configured with transport type `sse` must be switched to `http`. Claude connectors (web, mobile, Desktop, Code) already use Streamable HTTP. The expiring `mcpSession` credential from #135 existed only for the SSE message endpoint and is removed with it. (#158)
+- **`@modelcontextprotocol/sdk` pinned to 1.30.0**, the exact version `agents` 0.21.0 requires as a peer. The stdio entry point still uses it. (#158)
+
+## [2.9.0] - 2026-08-24
+
+### ✨ Added
+
+- **Account timezone and today's date on list responses**: task-list responses (`list`, `list_all_uncompleted`) and schedule responses now begin with a one-line header, e.g. `Account timezone: America/Denver | Today: 2026-08-24 (Monday)`. Date-relative reasoning the model does itself (weekday, "now") previously had nothing in the payload naming the account's zone, so fresh agents inferred "now" from the newest `updatedTime` and sometimes reported the wrong day. The zone is already resolved for rendering, so this adds no API calls, and it lands on both the stdio and Worker entry points. (#151, closes #150)
+- **`list_all_uncompleted` honors `dueDate` and `priority`**: these were on the shared `motion_tasks` schema but silently dropped, so "due this week across all workspaces" returned everything. Both filters are now threaded (dueDate validated in the account zone) through the per-workspace queries. (#149)
+- **`list` gains `completedAfter` / `completedBefore`**: Motion has no server-side completion-date filter, so "what did I get done this week?" meant dumping all statuses and filtering by hand. These client-side day-granularity bounds (account zone, both inclusive) auto-imply `includeAllStatuses`; a very large window stays bounded by `MAX_PAGES` and surfaces in truncation metadata rather than truncating silently. (#149)
+- **Schedule responses print each day's working hours**: `formatScheduleList` now shows the start-end times per day instead of only a working-days count, so "when am I free?" can anchor to real hours. The times were already in the payload. The tool description notes these are recurring working-hour templates only and do not expose calendar events or meetings. (#149)
+- **`motion_statuses` moved into the `essential` tier** (now 8 tools), so marking a task done can look up the workspace's resolved status name instead of guessing it. (#149)
+- **Cloudflare Worker observability enabled**: `wrangler.toml` now turns on Workers logs, so invocations are traceable in the Cloudflare dashboard for debugging.
+
 ### 🔒 Security
 
 - **Fixed fail-open authentication in the Cloudflare Worker (critical)**: when `MOTION_MCP_SECRET` was unset, the path-secret check compared `undefined !== undefined` and authorized every request, exposing unauthenticated MCP access to the Motion account. The Worker now fails closed with a 500. (#132)
@@ -17,6 +50,7 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug Fixes
 
+- **`dueDate` filter dropped same-day tasks for accounts west of UTC**: `list` compared each task's raw UTC date against a local calendar filter value. A task due end-of-day local time is stored as a UTC instant on the *next* calendar day, so it sorted after "today" and was silently dropped from "what's due today?" even though its display (rendered in the account zone) showed the correct day. Each task's `dueDate` is now reduced to a calendar date in the account timezone before comparing (new `calendarDateInZone` helper), falling back to the UTC date portion when no zone is resolvable. The `dueDate` filter is also now documented as an inclusive on-or-before-day bound that includes overdue tasks. (#148)
 - **Assignee names resolved against the wrong workspace**: `move` and `update` resolved an assignee name through a cross-workspace search that returned the first match found, so a name held by users in two workspaces could reassign a task to the wrong person. Resolution is now scoped to the destination workspace on `move` and to the task's own workspace on `update`. (#132)
 - **`assignee` name and the `me` shortcut were dropped**: both were silently discarded or forwarded literally on task create/update/move, and `me` was unresolved on recurring task creation. (#132)
 - **`sanitize` deleted ordinary text**: the tag-stripping regex removed any `<...>` span, so text like `x < 5 and y > 3` lost content. It is now anchored to real HTML tag names. (#132)
@@ -47,8 +81,15 @@ All notable changes to this project will be documented in this file.
 ### 🧪 Testing
 
 - Added regression coverage for assignee resolution and workspace scoping, sanitize tag anchoring, frequency transforms, duration parsing, validator cloning/coercion, custom tool de-duplication, and status/search/custom-field/recurring handler paths. 539 tests across 30 files.
-- **Known gap**: `src/worker.ts` has no test coverage. `crypto.subtle.timingSafeEqual` is workerd-only and unavailable in the plain-Node Vitest setup, so covering the auth path needs `@cloudflare/vitest-pool-workers`. Tracked as follow-up work.
+- **`src/worker.ts` auth is now covered under workerd**: a `worker` Vitest project runs the auth path inside `@cloudflare/vitest-pool-workers`, so `crypto.subtle.timingSafeEqual`, the real `Request`/`URL` rewrite semantics, and the Durable Object bindings are exercised in the same runtime as production. (#139)
 - Covered four implemented-but-untested paths surfaced by the #132 review: `jsonSchemaToZodObject` strictness (rejects unknown keys; enforces `minLength`, `minimum: 0`, `minItems: 1`), `fetchAllPages` truncation (oversized-page stop without cursor advance, accurate `returnedCount`, `max_items` precedence, `max_pages` ceiling), the `workspaceResolver` ambiguous case-insensitive-match warning, and `endOfDayInZone` across DST transitions in both hemispheres plus a fixed-offset control. (#136)
+- **`npm run test:types` was failing**: `tsconfig.tests.json` type-checked `src/utils/sessionCredential.ts`, which uses workerd-only APIs (`CryptoKey`, `crypto.subtle.timingSafeEqual`) unavailable under the Node libs of that config. It is now excluded there, matching `tsconfig.json`; the file stays type-checked under Workers types via `tests/worker/tsconfig.json`.
+- **Integration tests silently skipped even with a key set**: `vitest.integration.config.ts` never loaded `.env`, so the `describe.skip` guard saw no `MOTION_API_KEY` and skipped all 26 tests while exiting 0. The config now loads `.env` via a `dotenv/config` setup file.
+- **Added a CI workflow** (`.github/workflows/ci.yml`) that runs the type-checks, build, and the node + worker test suites on every push to `main` and every pull request. It runs on Node 24 (the workerd test project requires Node >= 22); integration tests are excluded as they need a live API key.
+
+### 📖 Documentation
+
+- **DEVELOPER.md listed the wrong default tool tier**: it labeled `essential` as the default, but the stdio server defaults to `complete` (10 tools). Corrected the tier list to match the code, README, and CLAUDE.md, with the tool counts each tier adds.
 
 ## [2.8.0] - 2026-03-02
 
