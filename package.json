@@ -71,7 +71,7 @@
     "prepublishOnly": "npm run type-check && npm run build"
   },
   "allowScripts": {
-    "workerd@1.20261119.1": true,
+    "workerd@1.20261208.1": true,
     "esbuild@0.28.2": true
   }
 }
