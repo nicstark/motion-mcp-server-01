@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "motion-dev": {
+      "command": "npx",
+      "args": ["ts-node", "src/mcp-server.ts"],
+      "env": {
+        "MOTION_API_KEY": "${MOTION_API_KEY}",
+        "MOTION_MCP_TOOLS": "${MOTION_MCP_TOOLS:-complete}"
+      }
+    }
+  }
+}

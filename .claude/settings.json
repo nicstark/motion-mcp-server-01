@@ -1,0 +1,19 @@
+{
+  "env": {
+    "WRANGLER_SEND_METRICS": "false"
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ \"$CLAUDE_CODE_REMOTE\" = \"true\" ] || exit 0; cd \"$CLAUDE_PROJECT_DIR\" && npm ci --no-audit --no-fund --loglevel=error >&2 && npx --yes tsx --version >/dev/null 2>&1; exit 0",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
+  }
+}
